@@ -1,9 +1,12 @@
-import { Feature } from '@tak-ps/node-cot'
-import { Static, Type, TSchema } from '@sinclair/typebox';
-import type { Event } from '@tak-ps/etl';
+import type { TSchema } from '@sinclair/typebox';
+import { Type } from '@sinclair/typebox';
+import type { Event, NamedSchema } from '@tak-ps/etl';
 import ETL, { SchemaType, handler as internal, local, DataFlowType, InvocationType } from '@tak-ps/etl';
-
-import { fetch } from '@tak-ps/etl';
+import Axon from './lib/axon.js';
+import type { AxonToken } from './lib/axon.js';
+import { DeviceSchema, SCHEMA_DEVICE, SYSTEM, OFFICER_TYPE, VEHICLE_TYPE, axonUnit } from './lib/unit.js';
+import type { DeviceCache, SyncedRecord } from './lib/devices.js';
+import { DeviceCacheSchema, DeviceSync } from './lib/devices.js';
 
 const InputSchema = Type.Object({
     AgencyName: Type.String({
@@ -13,8 +16,9 @@ const InputSchema = Type.Object({
         description: 'Used to prefix the Callsign'
     })),
     DataTimeout: Type.Integer({
-        description: 'Get locations updated within the last provided number of minutes',
-        default: 5
+        description: 'Minutes after its last reported location a Device is dropped from TAK clients',
+        default: 5,
+        minimum: 1
     }),
     PartnerID: Type.String({
         description: 'Generated as part of API Access Flow'
@@ -25,34 +29,24 @@ const InputSchema = Type.Object({
     ClientSecret: Type.String({
         description: 'Generated as part of API Access Flow'
     }),
+    OfficerType: Type.String({
+        'default': OFFICER_TYPE,
+        '@widget': 'type',
+        'description': 'MIL-STD-2525E Symbol ID of a Device assigned to an officer - defaults to a friendly law enforcement unit'
+    }),
+    VehicleType: Type.String({
+        'default': VEHICLE_TYPE,
+        '@widget': 'type',
+        'description': 'MIL-STD-2525E Symbol ID of a Device assigned to a vehicle - defaults to a friendly land vehicle'
+    }),
+    Channels: Type.Array(Type.Integer({ minimum: 0 }), {
+        default: [],
+        description: 'TAK Channel bitpos values new Devices are shared with - empty inherits the Channels of the Layer\'s Connection; Channel assignments of existing Devices are never changed'
+    }),
     DEBUG: Type.Boolean({
         default: false,
         description: 'Print results in logs'
     })
-});
-
-const OutputSchema = Type.Object({
-    partnerName: Type.String(),
-    axonDeviceId: Type.String(),
-    deviceModel: Type.Optional(Type.String()),
-    deviceUpdateTimestamp: Type.Integer(),
-    deviceSerial: Type.String(),
-    location_accuracy: Type.Number(),
-    location_latitude: Type.Number(),
-    location_longitude: Type.Number(),
-    location_locationUpdateTimestamp: Type.Integer(),
-    status: Type.String(),
-    stream_isStreamable: Type.Boolean(),
-    signalStrength: Type.Optional(Type.String()),
-    battery: Type.Optional(Type.Integer()),
-    primary_assignee_firstName: Type.Optional(Type.String()),
-    primary_assignee_lastName: Type.Optional(Type.String()),
-    primary_assignee_badgeNumber: Type.Optional(Type.String()),
-    primary_assignee_userId: Type.Optional(Type.String()),
-
-    vehicle_vehicleId: Type.Optional(Type.String()),
-    vehicle_assigneeType: Type.Optional(Type.String()),
-    vehicle_vehicleName: Type.Optional(Type.String()),
 });
 
 export default class Task extends ETL {
@@ -60,260 +54,121 @@ export default class Task extends ETL {
     static flow = [ DataFlowType.Incoming ];
     static invocation = [ InvocationType.Schedule ];
 
+    safeUrlAllow: string[] = [];
+
     async schema(
         type: SchemaType = SchemaType.Input,
         flow: DataFlowType = DataFlowType.Incoming
-    ): Promise<TSchema> {
+    ): Promise<TSchema | Array<NamedSchema>> {
         if (flow !== DataFlowType.Incoming) return Type.Object({});
 
-        return type === SchemaType.Input ? InputSchema : OutputSchema;
+        if (type === SchemaType.Input) return InputSchema;
+
+        return [
+            { id: SCHEMA_DEVICE, schema: DeviceSchema }
+        ];
     }
 
     async control(): Promise<void> {
-        const layer = await this.fetchLayer();
         const env = await this.env(InputSchema);
-        const incomingEphemeral = layer.incoming?.ephemeral;
-        const storedToken = typeof incomingEphemeral?.access_token === 'string' ? incomingEphemeral.access_token : '';
-        const storedExpires = typeof incomingEphemeral?.access_token_expires === 'string' ? incomingEphemeral.access_token_expires : '';
 
-        let access_token: string;
+        const axon = new Axon({
+            url: this.agencyUrl(env.AgencyName),
+            allow: this.safeUrlAllow,
+            partner: env.PartnerID,
+            client: env.ClientID,
+            secret: env.ClientSecret,
+            debug: env.DEBUG
+        });
 
-        if (
-            !storedToken
-            || !storedExpires
-            // If Token is going to expire within 1 minute, request a new token
-            || (Number(storedExpires) + 60000) < Date.now()
-        ) {
+        const stored = await this.storedToken();
+        let token: AxonToken;
+
+        if (Axon.usable(stored)) {
+            token = stored;
+        } else {
             console.log('ok - Requesting New Token');
 
-            const oauthReq = await fetch(`https://${env.AgencyName}.evidence.com/api/oauth2/token`, {
-                method: 'POST',
-                headers: {
-                    'content-type': 'application/x-www-form-urlencoded'
-                },
-                body: new URLSearchParams({
-                    grant_type: 'client_credentials',
-                    partner_id: env.PartnerID,
-                    client_id: env.ClientID,
-                    client_secret: env.ClientSecret
-                })
-            })
+            token = await axon.token();
 
-            if (oauthReq.status !== 200) {
-                console.error(oauthReq.status, await oauthReq.text());
-                throw new Error('OAuth Request Failed');
-            }
-
-            const oauthRes = await oauthReq.typed(Type.Object({
-                access_token: Type.String(),
-                token_type: Type.String(),
-                expires_in: Type.Integer(),
-                expires_on: Type.Integer(),
-                not_before: Type.Integer(),
-                version: Type.String(),
-                entity: Type.Object({
-                    type: Type.String(),
-                    id: Type.String(),
-                    partner_id: Type.String()
-                })
-            }));
-
-            await this.setEphemeral({
-                access_token: oauthRes.access_token,
-                access_token_expires: String(oauthRes.expires_on)
-            })
-
-            access_token = oauthRes.access_token;
-        } else {
-            access_token = storedToken;
+            await this.patchEphemeral({
+                access_token: token.access_token,
+                access_token_expires: String(token.expires)
+            });
         }
 
         console.log('ok - requesting devices');
-        let from = 0;
 
-        let total;
+        const devices = await axon.devices(token.access_token);
 
-        do {
-            const devicesReq = await fetch(`https://${env.AgencyName}.evidence.com/respond/api/v1/devices/states/search`, {
-                method: 'POST',
-                headers: {
-                    Accept: 'application/json',
-                    'Content-Type': 'application/json',
-                    'Client-Type': 'EXTERNAL',
-                    Authorization: `Bearer ${access_token}`
-                },
-                body: JSON.stringify({
-                    from,
-                    size: 2000
-                })
+        if (devices === null) {
+            console.log('not ok - No Devices Data Returned - Is the API Token Scoped Correctly?');
+            return;
+        }
+
+        const records: Array<SyncedRecord> = [];
+
+        for (const device of devices) {
+            const record = axonUnit(device, {
+                acronym: env.AgencyAcronym,
+                timeout: env.DataTimeout,
+                officerType: env.OfficerType,
+                vehicleType: env.VehicleType
             });
 
-            const devicesRes = await devicesReq.typed(Type.Object({
-                meta: Type.Object({
-                    correlationId: Type.String(),
-                    serverTimestamp: Type.Integer(),
-                    totalHits: Type.Optional(Type.Integer()),
-                    count: Type.Optional(Type.Integer())
-                }),
-                data: Type.Optional(Type.Array(Type.Object({
-                    partnerId: Type.String(),
-                    partnerName: Type.String(),
-                    axonDeviceId: Type.String(),
-                    deviceModel: Type.Optional(Type.String()),
-                    deviceUpdateTimestamp: Type.Integer(),
-                    attributes: Type.Object({
-                        deviceSerial: Type.String(),
-                        location: Type.Optional(Type.Object({
-                            accuracy: Type.Number(),
-                            latitude: Type.Number(),
-                            longitude: Type.Number(),
-                            locationUpdateTimestamp: Type.Integer()
-                        })),
-                        status: Type.String(),
-                        stream: Type.Optional(Type.Object({
-                            isStreamable: Type.Boolean(),
-                            reason: Type.Optional(Type.String())
-                        })),
-                        links: Type.Optional(Type.Object({
-                            view: Type.String()
-                        })),
-                        signalStrengths: Type.Optional(Type.Array(Type.Object({
-                            signalStrength: Type.String()
-                        }))),
-                        batteries: Type.Optional(Type.Array(Type.Object({
-                            batteryPercentage: Type.Integer()
-                        }))),
-                        connectedDevices: Type.Optional(Type.Array(Type.Object({
-                            axonDeviceId: Type.String()
-                        }))),
-                        vehicle: Type.Optional(Type.Object({
-                            assigneeType: Type.String(),
-                            vehicleName: Type.String(),
-                            vehicleId: Type.String()
-                        })),
-                        assignees: Type.Optional(Type.Array(Type.Object({
-                            assigneeType: Type.String(),
-                            firstName: Type.String(),
-                            lastName: Type.String(),
-                            badgeNumber: Type.String(),
-                            userId: Type.String(),
-                            primary: Type.Boolean()
-                        })))
-                    })
-                })))
-            }), {
-                verbose: true
-            });
+            if (record) records.push(record);
+        }
 
-            const features: Static<typeof Feature.InputFeature>[] = [];
+        console.log(`ok - obtained ${devices.length} devices, ${records.length} located & assigned`);
 
-            if (devicesRes.data === undefined) {
-                console.log('not ok - No Devices Data Returned - Is the API Token Scoped Correctly?');
-                return;
-            }
+        const sync = new DeviceSync(this.api, await this.deviceCache(), {
+            system: SYSTEM,
+            channels: env.Channels
+        });
 
-            for (const device of devicesRes.data) {
-                const primary = (device.attributes.assignees ?? []).filter((user) => {
-                    return user.primary
-                })
+        await sync.syncAll(records);
 
-                if (device.attributes.status === 'DOCKED') {
-                    // We don't care about charging devices
-                    continue;
-                } else if (
-                    // If the device has no location, we can't use it
-                    !device.attributes.location
-                    // We cut off devices if we haveh't seen them for 30 minutes
-                    || new Date(device.attributes.location.locationUpdateTimestamp).getTime() < Date.now() - (env.DataTimeout * 60 * 1000)
-                ) {
-                console.error(JSON.stringify(device));
-                    continue;
-                }
+        await this.patchEphemeral({ devices: sync.cache });
 
+        console.log(`ok - ${sync.summary()}`);
+    }
 
-                const metadata = {
-                    partnerName: device.partnerName,
-                    axonDeviceId: device.axonDeviceId,
-                    deviceModel: device.deviceModel,
-                    deviceUpdateTimestamp: device.deviceUpdateTimestamp,
-                    deviceSerial: device.attributes.deviceSerial,
-                    location_accuracy: device.attributes.location.accuracy,
-                    location_latitude: device.attributes.location.latitude,
-                    location_longitude: device.attributes.location.longitude,
-                    location_locationUpdateTimestamp: device.attributes.location.locationUpdateTimestamp,
-                    status: device.attributes.status,
-                    stream_isStreamable: device.attributes.stream ? device.attributes.stream.isStreamable : false,
-                    signalStrength: device.attributes.signalStrengths ? device.attributes.signalStrengths[0].signalStrength : undefined,
-                    battery: device.attributes.batteries ? device.attributes.batteries[0].batteryPercentage : undefined,
-                    primary_assignee_firstName: primary.length > 0 ? primary[0].firstName : undefined,
-                    primary_assignee_lastName: primary.length > 0 ? primary[0].lastName : undefined,
-                    primary_assignee_badgeNumber: primary.length > 0 ? primary[0].badgeNumber : undefined,
-                    primary_assignee_userId: primary.length > 0 ? primary[0].userId : undefined,
-                    vehicle_vehicleId: device.attributes.vehicle ? device.attributes.vehicle.vehicleId : undefined,
-                    vehicle_assigneeType: device.attributes.vehicle ? device.attributes.vehicle.assigneeType : undefined,
-                    vehicle_vehicleName: device.attributes.vehicle ? device.attributes.vehicle.vehicleName : undefined
-                }
+    agencyUrl(agency: string): string {
+        if (!/^[a-z0-9-]+$/i.test(agency)) throw new Error('AgencyName must be the evidence.com account name alone - letters, numbers & dashes');
 
-                if (primary.length > 0) {
-                    features.push({
-                        id: device.axonDeviceId,
-                        type: 'Feature',
-                        properties: {
-                            type: 'a-f-G-U-U-L',
-                            how: 'm-g',
-                            callsign: (primary.length > 0 ? `${env.AgencyAcronym || ''} ${primary[0].firstName.slice(0, 1)}. ${primary[0].lastName}` : 'Unknown User').trim(),
-                            time: new Date().toISOString(),
-                            start: new Date(device.attributes.location.locationUpdateTimestamp).toISOString(),
-                            status: device.attributes.batteries ? {
-                                battery: String(device.attributes.batteries[0].batteryPercentage)
-                            } : undefined,
-                            remarks: [
-                                'Type: Officer',
-                                `Agency: ${device.partnerName}`,
-                                `Name: ${primary.length > 0 ? primary[0].firstName + " " + primary[0].lastName: "Unknown"}`
-                            ].join('\n'),
-                            metadata: metadata
-                        },
-                        geometry: {
-                            type: 'Point',
-                            coordinates: [ device.attributes.location.longitude, device.attributes.location.latitude ]
-                        }
-                    });
-                } else if (device.attributes.vehicle) {
-                    features.push({
-                        id: device.axonDeviceId,
-                        type: 'Feature',
-                        properties: {
-                            type: 'a-f-G-E-V',
-                            how: 'm-g',
-                            callsign: device.attributes.vehicle.vehicleName,
-                            time: new Date().toISOString(),
-                            start: new Date(device.attributes.location.locationUpdateTimestamp).toISOString(),
-                            remarks: [
-                                'Type: Vehicle',
-                                `Agency: ${device.partnerName}`,
-                                `Name: ${device.attributes.vehicle.vehicleName}`
-                            ].join('\n'),
-                            metadata: metadata
-                        },
-                        geometry: {
-                            type: 'Point',
-                            coordinates: [ device.attributes.location.longitude, device.attributes.location.latitude ]
-                        }
-                    });
-                }
-            }
+        return `https://${agency}.evidence.com`;
+    }
 
-            const fc: Static<typeof Feature.InputFeatureCollection> = {
-                type: 'FeatureCollection',
-                features: features
-            }
+    async storedToken(): Promise<Partial<AxonToken>> {
+        const ephemeral = (await this.fetchLayer()).incoming?.ephemeral;
 
-            await this.submit(fc);
+        return {
+            access_token: typeof ephemeral?.access_token === 'string' ? ephemeral.access_token : undefined,
+            expires: typeof ephemeral?.access_token_expires === 'string' ? Number(ephemeral.access_token_expires) : undefined
+        };
+    }
 
-            total = devicesRes.meta.totalHits ?? 0;
-            from = from + 2000;
-        } while (total > from)
+    async deviceCache(): Promise<DeviceCache> {
+        const layer = await this.fetchLayer();
+
+        try {
+            return this.type(DeviceCacheSchema, layer.incoming?.ephemeral.devices ?? {});
+        } catch {
+            return {};
+        }
+    }
+
+    /**
+     * The ephemeral store is replaced on every write - merge so the token
+     * & the Device cache never clobber each other
+     */
+    async patchEphemeral(values: Record<string, unknown>): Promise<void> {
+        const layer = await this.fetchLayer();
+        const ephemeral = { ...layer.incoming?.ephemeral, ...values };
+
+        await this.setEphemeral(ephemeral);
+
+        if (layer.incoming) layer.incoming.ephemeral = ephemeral;
     }
 }
 

@@ -10,11 +10,24 @@
 
 ## Version History
 
+### Pending Release
+
+### v1.21.0
+
+- :bug: `AgencyName` was placed in the request host unchecked and that host was exempted from the SSRF checks, so a Layer could be pointed at an internal address - the name must now be letters, numbers & dashes and the exemption is removed
+- :arrow_up: Update `@tak-ps/node-safeurl` to v1.11.0 - guards the connect address against DNS rebinding and drops credential headers on a cross-origin redirect
+- :rocket: Pass the tag name to the release workflow through the environment & add a `.dockerignore`
+- :rocket: **Breaking** Write each Axon device as a Core Device through the `@tak-ps/etl` Device SDK instead of submitting CoT Features - the Layer needs the `device:create`, `device:read` & `device:update` permissions in place of `feature:*`
+- :rocket: `DataTimeout` is applied as the Device `stale` - a Device that is docked, unassigned or stops reporting a location is dropped from TAK clients once it has passed
+- :tada: Add `OfficerType`, `VehicleType` & `Channels` configuration
+- :bug: Refresh the OAuth token a minute before it expires instead of a minute after
+- :bug: Storing a new OAuth token no longer clears the rest of the ephemeral store
+- :bug: An empty `signalStrengths` or `batteries` array no longer fails the run
+- :white_check_mark: Add unit tests
+
 ### v1.20.0
 
 - :arrow_up: Update Core Dependencies
-
-### Pending Release
 
 ### v1.20.1
 

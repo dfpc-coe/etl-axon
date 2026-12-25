@@ -1,16 +1,26 @@
 {
     "version": "1.0",
     "name": "Axon",
-    "description": "Ingests device and unit locations from the Axon platform and posts them to the map.",
+    "description": "Ingests officer and vehicle locations from the Axon platform and registers each Axon device as a Core Device.",
     "compute": {
         "memory": 512,
         "timeout": 60
     },
     "permissions": [
         {
-            "resource": "feature:*",
+            "resource": "device:create",
             "required": true,
-            "description": "Axon posts device and unit locations to the map"
+            "description": "Axon creates a Core Device for every located body camera or vehicle assigned to an officer or unit"
+        },
+        {
+            "resource": "device:read",
+            "required": true,
+            "description": "Axon looks up the Device previously created for a camera or vehicle when its cache has no record of it"
+        },
+        {
+            "resource": "device:update",
+            "required": true,
+            "description": "Axon updates each Device with its latest location, status and battery level"
         }
     ],
     "invocations": {
