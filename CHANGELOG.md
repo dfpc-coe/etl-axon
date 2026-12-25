@@ -12,7 +12,7 @@
 
 ### Pending Release
 
-### v1.21.0
+### v2.0.0
 
 - :bug: `AgencyName` was placed in the request host unchecked and that host was exempted from the SSRF checks, so a Layer could be pointed at an internal address - the name must now be letters, numbers & dashes and the exemption is removed
 - :arrow_up: Update `@tak-ps/node-safeurl` to v1.11.0 - guards the connect address against DNS rebinding and drops credential headers on a cross-origin redirect
