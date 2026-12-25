@@ -2,7 +2,7 @@
     "name": "coe-etl-axon",
     "type": "module",
     "private": true,
-    "version": "1.20.0",
+    "version": "2.0.0",
     "description": "Bring Axon body camera and vehicle locations into the TAK System",
     "main": "task.ts",
     "scripts": {
